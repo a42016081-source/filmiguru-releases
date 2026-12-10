@@ -79,11 +79,27 @@ async def main():
         raise SystemExit(f"Missing secrets: {', '.join(missing)}")
 
     reset_dirs()
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
+    client = TelegramClient(StringSession(), API_ID, API_HASH, flood_sleep_threshold=3600)
     await client.start(bot_token=BOT_TOKEN)
     me = await client.get_me()
     log.info(f"Bot started: @{me.username}")
     stop = asyncio.Event()
+    dl_lock = asyncio.Lock()          # files ek-ek karke download hongi (flood wait kam)
+
+    async def fetch(msg, path, m, name):
+        size = msg.file.size or 0
+        done, last = 0, 0.0
+        async with dl_lock:
+            await say(m, f"📥 {name} downloading...")
+            with open(path, "wb") as f:
+                async for chunk in client.iter_download(msg.media, request_size=1024 * 1024):
+                    f.write(chunk)
+                    done += len(chunk)
+                    state["last"] = time.time()
+                    if time.time() - last > 20:
+                        last = time.time()
+                        pct = f"{done * 100 / size:.0f}% · " if size else ""
+                        await say(m, f"📥 {name}\n{pct}{done/1024**2:.0f}/{size/1024**2:.0f} MB")
 
     def mine(e):
         return e.is_private and e.sender_id == OWNER_ID
@@ -131,15 +147,21 @@ async def main():
         state["last"] = time.time()
         name = e.message.file.name or f"file_{e.id}"
         path = os.path.join(WORK, "in", f"{e.id:010d}__{name}")
-        m = await e.reply(f"📥 {name} downloading...")
+        m = await e.reply(f"⏳ {name} queued...")
         state["pending"] += 1
         try:
-            await client.download_media(e.message, file=path)
+            await fetch(e.message, path, m, name)
         except Exception as ex:
             state["pending"] -= 1
             await say(m, f"❌ Download failed: {ex}")
             return
         state["pending"] -= 1
+        size = os.path.getsize(path)
+        if any(n.lower() == name.lower() and os.path.exists(p) and os.path.getsize(p) == size
+               for p, n in state["files"]):
+            os.remove(path)
+            await say(m, f"⚠️ {name} dobara aaya (same naam aur size), skip kar diya.")
+            return
         state["files"].append((path, name))
         state["last"] = time.time()
         await say(m, f"✅ {name} ({os.path.getsize(path)/1024**2:.0f} MB)\n"
@@ -161,6 +183,7 @@ async def main():
         m = await e.reply("🔍 Detecting archive...")
         try:
             arch, paths = prepare_parts(state["files"])
+            state["files"] = [(p, os.path.basename(p)) for p in paths]
             first = pick_first(paths)
             if not first:
                 await say(m, "❌ Valid archive nahi mila (.7z/.zip/.001)."); return
